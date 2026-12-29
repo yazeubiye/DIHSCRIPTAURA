@@ -1,1 +1,1213 @@
+--[[
+  Under-ice autofish + mini UI (Enable / Disable)
 
+  - Moves under the ice (anchor 340, 432.5, 152) and holds that spot every frame
+    by forcing the CFrame (the HumanoidRootPart is NOT anchored: an anchored HRP
+    makes the server ignore the fishing prompt).
+  - Loop: fishing prompt -> cast -> wait for nibble (red dot) -> hook ->
+    minigame -> catch -> back to the prompt.
+  - The hook is triggered by a dedicated RenderStepped watcher: as soon as OUR
+    cast phase becomes "nibble", Client.click(true) is called in the same frame
+    (retried every frame while the nibble is active). No red dot is ever missed,
+    even if the main loop is busy elsewhere.
+  - The minigame is only driven on OUR SurfaceGui (AlwaysOnTop == true).
+  - Local defenses: anchor, ForceField, character parts hidden from hitboxes
+    (CanQuery/CanTouch/CanCollide off), local Ragdoll/Stun/Freeze cleanup,
+    local heal, under-ice evasion when another player gets close.
+  - Mini UI: Enable / Disable button + status and catch counter.
+  - Disabling puts EVERYTHING back to normal: active cast/minigame cancelled,
+    minigame config restored, ForceField removed, character parts restored,
+    character moved back on the ice above the fishing spot, no more casts,
+    hooks, evasions or anchor holding. Only the mini UI stays so the farm can
+    be enabled again. Enabling re-applies everything and dives back under the ice.
+]]
+
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local CollectionService = game:GetService("CollectionService")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+
+local LocalPlayer = Players.LocalPlayer
+local Fishing = ReplicatedStorage:WaitForChild("Fishing")
+local Config = require(Fishing:WaitForChild("Config"))
+local Cast = require(Fishing:WaitForChild("Cast"))
+local Client = require(Fishing:WaitForChild("Client"))
+local FishingMinigame = require(Fishing:WaitForChild("FishingMinigame"))
+local FishingRemote = Fishing:WaitForChild("FishingRemote")
+
+-- Cleanly stop any previous instance
+do
+    local prev = getgenv().autofishUnderIce
+    if prev and type(prev.stop) == "function" then
+        pcall(prev.stop)
+    end
+    if getgenv().afWatcher then
+        pcall(function() getgenv().afWatcher:Disconnect() end)
+        getgenv().afWatcher = nil
+    end
+    if getgenv().underIceGuard then
+        pcall(function() getgenv().underIceGuard:Disconnect() end)
+        getgenv().underIceGuard = nil
+    end
+    getgenv().afWatcherStop = true
+end
+
+-- Catch point, just under the ice (HRP ~= 340, 432.5, 152)
+local DEFAULT_ANCHOR = Vector3.new(340, 432.5, 152)
+local ANCHOR_DIR = Vector3.new(0.867131, 0, -0.498080).Unit
+-- Normal character position on the ice, above the fishing spot
+local SURFACE_SPOT = Vector3.new(340, 439.3025, 152)
+
+-- Original minigame values (Config.Minigame.GainRate / LossRate)
+local ORIGINAL_GAIN = 0.28
+local ORIGINAL_LOSS = 0.23
+
+local state = {
+    running = true,
+    enabled = true,
+    status = "boot",
+    catches = 0,
+    fails = 0,
+    misses = 0,
+    recoveries = 0,
+    snaps = 0,
+    healthGuards = 0,
+    ccClears = 0,
+    evades = 0,
+    startedAt = os.clock(),
+    statusAt = 0,
+    anchorPos = DEFAULT_ANCHOR,
+    anchorCF = CFrame.lookAt(DEFAULT_ANCHOR, DEFAULT_ANCHOR + ANCHOR_DIR),
+    lastAnchorChangeAt = 0,
+    lastSnapLogAt = 0,
+    pendingDamage = 0,
+    events = {},
+    samples = {},
+    hook = { nibbles = 0, hooked = 0, tries = 0, lastAt = 0, active = false },
+    ui = nil,
+}
+getgenv().autofishUnderIce = state
+
+-- forward declarations
+local writeStatus
+local updateUI
+local getOwnMinigame
+local playMinigame
+local abortCast
+local resetMinigamePressed
+local releaseCharacter
+local startMainLoop
+local watcherConn
+local guardConn
+local charConn
+local charAddedConn
+local runnerActive = false
+local defendedChar = nil
+local lastHealth = {}
+local lastPartSweep = 0
+
+local function now()
+    return os.clock()
+end
+
+local function logEvent(msg)
+    local line = string.format("[%7.2f] %s", now() - state.startedAt, tostring(msg))
+    table.insert(state.events, line)
+    if #state.events > 80 then
+        table.remove(state.events, 1)
+    end
+end
+
+local function getCharacter()
+    local char = LocalPlayer.Character
+    if not char then return nil end
+    local hrp = char:FindFirstChild("HumanoidRootPart")
+    local hum = char:FindFirstChildOfClass("Humanoid")
+    return char, hrp, hum
+end
+
+local function getPrompt()
+    local ok, tagged = pcall(CollectionService.GetTagged, CollectionService, Config.PromptTag or "FishingPrompt")
+    if ok and tagged then
+        for _, inst in ipairs(tagged) do
+            if inst and inst.Parent and inst:IsA("ProximityPrompt") then
+                return inst
+            end
+        end
+    end
+    return nil
+end
+
+local function setAnchor(pos)
+    state.anchorPos = pos
+    state.anchorCF = CFrame.lookAt(pos, pos + ANCHOR_DIR)
+    state.lastAnchorChangeAt = now()
+end
+
+local function horizontalDistance(a, b)
+    local dx = a.X - b.X
+    local dz = a.Z - b.Z
+    return math.sqrt(dx * dx + dz * dz)
+end
+
+local function nearestOtherPlayerDistance(pos)
+    local best = math.huge
+    for _, plr in ipairs(Players:GetPlayers()) do
+        if plr ~= LocalPlayer and plr.Character then
+            local h = plr.Character:FindFirstChild("HumanoidRootPart")
+            if h then
+                local d = horizontalDistance(h.Position, pos)
+                if d < best then best = d end
+            end
+        end
+    end
+    return best
+end
+
+-- ---------------------------------------------------------------------------
+-- Status file (debug)
+-- ---------------------------------------------------------------------------
+
+function writeStatus(force)
+    local t = now()
+    if not force and (t - state.statusAt) < 0.6 then return end
+    state.statusAt = t
+    local char, hrp, hum = getCharacter()
+    local phase = Cast.state(LocalPlayer)
+    local prompt = getPrompt()
+    local pp = prompt and prompt.Parent and prompt.Parent.WorldPosition
+    local lines = {
+        "enabled=" .. tostring(state.enabled),
+        "status=" .. tostring(state.status),
+        "catches=" .. tostring(state.catches),
+        "fails=" .. tostring(state.fails),
+        "misses=" .. tostring(state.misses),
+        "recoveries=" .. tostring(state.recoveries),
+        "nibbles=" .. tostring(state.hook.nibbles),
+        "hooked=" .. tostring(state.hook.hooked),
+        "snaps=" .. tostring(state.snaps),
+        "healthGuards=" .. tostring(state.healthGuards),
+        "ccClears=" .. tostring(state.ccClears),
+        "evades=" .. tostring(state.evades),
+        "elapsed=" .. string.format("%.1f", t - state.startedAt),
+        string.format("anchor=%.2f,%.2f,%.2f", state.anchorPos.X, state.anchorPos.Y, state.anchorPos.Z),
+        "hrp=" .. tostring(hrp and string.format("%.2f,%.2f,%.2f", hrp.Position.X, hrp.Position.Y, hrp.Position.Z)),
+        "humHealth=" .. tostring(hum and hum.Health),
+        "phase=" .. tostring(phase and phase.phase),
+        "phaseMisses=" .. tostring(phase and phase.misses),
+        "promptEnabled=" .. tostring(prompt and prompt.Enabled),
+        "promptAction=" .. tostring(prompt and prompt.ActionText),
+        "promptPos=" .. tostring(pp and string.format("%.2f,%.2f,%.2f", pp.X, pp.Y, pp.Z)),
+        "gingerbread=" .. tostring(LocalPlayer:GetAttribute("Gingerbread")),
+        "candy=" .. tostring(LocalPlayer:GetAttribute("Candy")),
+        "charFishing=" .. tostring(char and char:FindFirstChild("Fishing") ~= nil),
+        "charRod=" .. tostring(char and char:FindFirstChild("FishingRod") ~= nil),
+        "anchr=" .. tostring(hrp and hrp.Anchored),
+        "minigameGain=" .. tostring(Config.Minigame.GainRate),
+        "minigameLoss=" .. tostring(Config.Minigame.LossRate),
+        "--- events ---",
+    }
+    for _, e in ipairs(state.events) do
+        table.insert(lines, e)
+    end
+    pcall(writefile, "autofish_underice_status.txt", table.concat(lines, "\n"))
+end
+
+-- ---------------------------------------------------------------------------
+-- Minigame: easing + driving OUR GUI
+-- ---------------------------------------------------------------------------
+
+function resetMinigamePressed()
+    pcall(function() FishingMinigame.Pressed = false end)
+end
+
+local function applyMinigamePatch()
+    pcall(function()
+        Config.Minigame.LossRate = 0
+        Config.Minigame.GainRate = math.max(ORIGINAL_GAIN, 0.34)
+    end)
+end
+
+local function restoreMinigamePatch()
+    pcall(function()
+        Config.Minigame.GainRate = ORIGINAL_GAIN
+        Config.Minigame.LossRate = ORIGINAL_LOSS
+    end)
+end
+
+-- Our minigame is created with OnTop = true (AlwaysOnTop == true).
+-- Mirror minigames of other players have AlwaysOnTop == false.
+function getOwnMinigame()
+    local pg = LocalPlayer:FindFirstChildOfClass("PlayerGui")
+    if not pg then return nil end
+    local _, hrp = getCharacter()
+    local best, bestDist = nil, math.huge
+    for _, child in ipairs(pg:GetChildren()) do
+        if child.Name == "FishingMinigame" and child.Enabled and child:FindFirstChild("Root") then
+            local own, dist = false, math.huge
+            if child:IsA("SurfaceGui") then
+                if child.AlwaysOnTop == true then
+                    local ad = child.Adornee
+                    if ad and ad:IsA("BasePart") then
+                        dist = hrp and (ad.Position - hrp.Position).Magnitude or 0
+                        own = dist < 8
+                    end
+                end
+            elseif child:IsA("ScreenGui") then
+                if Config.Minigame and Config.Minigame.OnScreen then
+                    own = true
+                    dist = 0
+                end
+            end
+            if own and dist < bestDist then
+                best, bestDist = child, dist
+            end
+        end
+    end
+    return best, bestDist
+end
+
+function playMinigame(gui)
+    local reachedOne = false
+    local start = now()
+    local prevFish, prevT = nil, nil
+    local lastSample = 0
+    local frames = 0
+    local samples = {}
+
+    while state.running and state.enabled and gui and gui.Parent and gui.Enabled do
+        local okData, hookPos, fishPos, prog, hookSize = pcall(function()
+            local root = gui:FindFirstChild("Root")
+            if not root then return nil end
+            local bar = root:FindFirstChild("Bar")
+            local track = bar and bar:FindFirstChild("Track")
+            local hookEl = track and track:FindFirstChild("Hook")
+            local fishEl = track and track:FindFirstChild("Fish")
+            local progress = root:FindFirstChild("Progress")
+            local frame = progress and progress:FindFirstChild("Frame")
+            local fill = frame and frame:FindFirstChild("Fill")
+            if not hookEl or not fishEl or not fill then return nil end
+            return 1 - hookEl.Position.Y.Scale,
+                1 - fishEl.Position.Y.Scale,
+                fill.Size.Y.Scale,
+                hookEl.Size.Y.Scale
+        end)
+
+        if okData and hookPos and fishPos and prog and hookSize then
+            local t = now()
+            local fishVel = 0
+            if prevFish and prevT and t > prevT then
+                fishVel = math.clamp((fishPos - prevFish) / (t - prevT), -4, 4)
+            end
+            prevFish, prevT = fishPos, t
+
+            -- Hook: AnchorPoint Y = 1 -> its position is its bottom edge.
+            -- The hook center is therefore hookPos + hookSize * 0.5.
+            local center = hookPos + hookSize * 0.5
+            local desired = fishPos + fishVel * 0.14
+            local press = desired > center + 0.004
+            if prog >= 1 then
+                reachedOne = true
+                press = false
+            end
+            pcall(function() Client.click(press == true) end)
+            frames += 1
+
+            if t - lastSample >= 0.08 then
+                lastSample = t
+                table.insert(samples, string.format("t=%.2f h=%.3f f=%.3f p=%.3f %s", t - start, hookPos, fishPos, prog, press and "DOWN" or "up"))
+                if #samples > 35 then table.remove(samples, 1) end
+            end
+        end
+
+        RunService.RenderStepped:Wait()
+    end
+
+    pcall(function() FishingMinigame.Pressed = false end)
+    state.samples = samples
+    return reachedOne, now() - start
+end
+
+function abortCast(reason)
+    local st = Cast.state(LocalPlayer)
+    if not st then return false end
+    local ph = st.phase
+    if ph == "reel" then return false end
+    state.recoveries += 1
+    logEvent("safety reel (" .. tostring(reason) .. ", phase=" .. tostring(ph) .. ")")
+    resetMinigamePressed()
+    pcall(function() FishingRemote:FireServer("reel") end)
+    pcall(function() Cast.reel(LocalPlayer) end)
+    return true
+end
+
+-- ---------------------------------------------------------------------------
+-- Character defenses (under ice + anti-move + anti-CC/heal)
+-- ---------------------------------------------------------------------------
+
+local CC_NAMES = {
+    Ragdoll = true,
+    Stun = true,
+    Freeze = true,
+    Slowed = true,
+    Slow = true,
+    NoRotate = true,
+    BeingGrabbed = true,
+    BodyGyroBind = true,
+}
+
+local function defendPart(p)
+    if not p or not p:IsA("BasePart") then return end
+    if p.CanQuery then pcall(function() p.CanQuery = false end) end
+    if p.CanTouch then pcall(function() p.CanTouch = false end) end
+    if p.CanCollide then pcall(function() p.CanCollide = false end) end
+end
+
+-- Put every character part back to its normal state.
+local function restoreAllParts()
+    local char = getCharacter()
+    if not char then return end
+    -- Default properties: everything is queryable / touchable again
+    for _, d in ipairs(char:GetDescendants()) do
+        if d:IsA("BasePart") then
+            pcall(function()
+                d.CanQuery = true
+                d.CanTouch = true
+            end)
+        end
+    end
+    -- Normal game collision state: only Torso and Head collide
+    -- (limbs, HRP and hitboxes stay at CanCollide = false).
+    for _, d in ipairs(char:GetChildren()) do
+        if d:IsA("BasePart") then
+            local collide = (d.Name == "Torso" or d.Name == "Head")
+            pcall(function() d.CanCollide = collide end)
+        end
+    end
+end
+
+-- Return the character to a completely normal state: no ForceField, no part
+-- modifications, standing back on the ice above the fishing spot.
+function releaseCharacter()
+    if charConn then pcall(function() charConn:Disconnect() end); charConn = nil end
+    defendedChar = nil
+    lastHealth = {}
+    state.hook.active = false
+
+    local char, hrp = getCharacter()
+    if char then
+        local ff = char:FindFirstChild("AbsoluteImmortal")
+        if ff then pcall(function() ff:Destroy() end) end
+    end
+    restoreAllParts()
+    if hrp then
+        -- Bring the character out from under the ice and stand it on the ice
+        -- above the fishing spot (under the ice the prompt would stay disabled).
+        pcall(function()
+            hrp.Anchored = false
+            hrp.CFrame = CFrame.lookAt(SURFACE_SPOT, SURFACE_SPOT + ANCHOR_DIR)
+            hrp.AssemblyLinearVelocity = Vector3.zero
+            hrp.AssemblyAngularVelocity = Vector3.zero
+        end)
+    end
+    if char then
+        local hum = char:FindFirstChildOfClass("Humanoid")
+        if hum and hum.Health > 0 then
+            pcall(function() hum:ChangeState(Enum.HumanoidStateType.GettingUp) end)
+        end
+    end
+end
+
+local function ensureDefenses(char)
+    if not char then return end
+    local hum = char:FindFirstChildOfClass("Humanoid")
+
+    -- Local ForceField: blocks TakeDamage on the client
+    if not char:FindFirstChild("AbsoluteImmortal") then
+        local ff = Instance.new("ForceField")
+        ff.Name = "AbsoluteImmortal"
+        ff.Visible = false
+        ff.Parent = char
+    end
+
+    -- Local cleanup of control states
+    for _, child in ipairs(char:GetChildren()) do
+        if CC_NAMES[child.Name] then
+            state.ccClears += 1
+            pcall(function() child:Destroy() end)
+        end
+    end
+
+    if defendedChar ~= char then
+        if charConn then pcall(function() charConn:Disconnect() end) end
+        defendedChar = char
+        charConn = char.DescendantAdded:Connect(function(d)
+            if state.running and state.enabled and d:IsA("BasePart") then defendPart(d) end
+        end)
+        for _, d in ipairs(char:GetDescendants()) do
+            if d:IsA("BasePart") then defendPart(d) end
+        end
+    end
+
+    -- Periodic re-application (new parts, reset properties)
+    if now() - lastPartSweep > 0.4 then
+        lastPartSweep = now()
+        for _, d in ipairs(char:GetDescendants()) do
+            if d:IsA("BasePart") then defendPart(d) end
+        end
+    end
+
+    if hum then
+        local prev = lastHealth[char]
+        if prev and hum.Health < prev - 0.5 and hum.Health > 0 then
+            state.pendingDamage += 1
+            logEvent(string.format("health drop %.0f -> %.0f", prev, hum.Health))
+        end
+        lastHealth[char] = hum.Health
+
+        if hum.Health > 0 and hum.Health < hum.MaxHealth then
+            state.healthGuards += 1
+            pcall(function() hum.Health = hum.MaxHealth end)
+        end
+
+        local st = hum:GetState()
+        if st == Enum.HumanoidStateType.FallingDown or st == Enum.HumanoidStateType.PlatformStanding then
+            pcall(function() hum:ChangeState(Enum.HumanoidStateType.GettingUp) end)
+        end
+    end
+end
+
+guardConn = RunService.RenderStepped:Connect(function()
+    if not state.running or not state.enabled then return end
+    local char, hrp, hum = getCharacter()
+    if not char or not hrp or not hum then return end
+
+    ensureDefenses(char)
+    if hum.Health <= 0 then return end
+
+    local pos = hrp.Position
+    local off = (pos - state.anchorPos).Magnitude
+    if (now() - state.lastAnchorChangeAt) > 0.12 and off > 0.35 then
+        state.snaps += 1
+        if off > 3 and (now() - state.lastSnapLogAt) > 1 then
+            state.lastSnapLogAt = now()
+            logEvent(string.format("snapped back (moved %.1f studs)", off))
+        end
+    end
+
+    -- Force the exact position every frame WITHOUT Anchored:
+    -- an anchored HRP makes the server ignore the fishing prompt.
+    if hrp.Anchored then
+        hrp.Anchored = false
+    end
+    hrp.CFrame = state.anchorCF
+    hrp.AssemblyLinearVelocity = Vector3.zero
+    hrp.AssemblyAngularVelocity = Vector3.zero
+end)
+getgenv().underIceGuard = guardConn
+
+charAddedConn = LocalPlayer.CharacterAdded:Connect(function(char)
+    defendedChar = nil
+    lastHealth[char] = nil
+    task.defer(function()
+        local hrp = char:WaitForChild("HumanoidRootPart", 3)
+        if hrp and state.running and state.enabled then
+            hrp.Anchored = false
+            hrp.CFrame = state.anchorCF
+        end
+    end)
+end)
+
+-- ---------------------------------------------------------------------------
+-- Under-ice candidates for evasion (stays under ICE, within fishing range)
+-- ---------------------------------------------------------------------------
+
+local function underIcePointValid(p)
+    local ok1, w = pcall(Config.waterNear, p)
+    if not ok1 or not w then return false end
+    local ok2, inLake = pcall(Config.inLake, p)
+    if not ok2 or inLake then return false end
+    return true
+end
+
+local candidates = { DEFAULT_ANCHOR }
+do
+    for x = 306, 397, 6.5 do
+        for z = 129, 200, 6.5 do
+            local p = Vector3.new(x, DEFAULT_ANCHOR.Y, z)
+            if math.abs(x - DEFAULT_ANCHOR.X) + math.abs(z - DEFAULT_ANCHOR.Z) > 1 then
+                if underIcePointValid(p) then
+                    table.insert(candidates, p)
+                end
+            end
+        end
+    end
+end
+
+local function chooseSafestAnchor(requireGain)
+    local currentScore = nearestOtherPlayerDistance(state.anchorPos)
+    local best, bestScore = nil, currentScore
+    for _, p in ipairs(candidates) do
+        local s = nearestOtherPlayerDistance(p)
+        if s > bestScore then
+            best, bestScore = p, s
+        end
+    end
+    if best and (not requireGain or bestScore > currentScore + requireGain) then
+        return best, bestScore
+    end
+    return nil, currentScore
+end
+
+local function evadeIfNeeded(force)
+    local pos = state.anchorPos
+    local d = nearestOtherPlayerDistance(pos)
+    local threshold = force and 100 or 13
+    if force or d < threshold then
+        local bestPos, bestScore = chooseSafestAnchor(5)
+        if bestPos then
+            setAnchor(bestPos)
+            state.evades += 1
+            logEvent(string.format("under-ice evasion: player at %.1f -> %.1f", d, bestScore))
+            return true
+        end
+    end
+    return false
+end
+
+-- Anti-attack watchdog: anchor displacement / damage -> under-ice evasion
+task.spawn(function()
+    while state.running do
+        task.wait(0.2)
+        if not state.running then break end
+        if state.enabled then
+            local d = nearestOtherPlayerDistance(state.anchorPos)
+            if state.pendingDamage > 0 or d < 7.5 then
+                local bestPos, bestScore = chooseSafestAnchor(5)
+                state.pendingDamage = 0
+                if bestPos then
+                    setAnchor(bestPos)
+                    state.evades += 1
+                    logEvent(string.format("emergency evasion: player at %.1f -> %.1f", d, bestScore))
+                end
+            end
+        else
+            state.pendingDamage = 0
+        end
+    end
+end)
+
+-- ---------------------------------------------------------------------------
+-- Fishing loop helpers
+-- ---------------------------------------------------------------------------
+
+local function triggerPrompt()
+    local prompt = getPrompt()
+    if not prompt or not prompt.Enabled then return false end
+    local hold = math.max(0.3, (tonumber(prompt.HoldDuration) or 0.375) + 0.18)
+    local ok1 = pcall(function() prompt:InputHoldBegin() end)
+    task.wait(hold)
+    local ok2 = pcall(function() prompt:InputHoldEnd() end)
+    if not ok1 or not ok2 then
+        logEvent("prompt InputHold failed")
+    end
+    return ok1 and ok2
+end
+
+local function waitFor(fn, timeout, step)
+    local start = now()
+    timeout = timeout or 5
+    step = step or 0.02
+    while now() - start < timeout do
+        if not state.running or not state.enabled then return false end
+        local ok, result = pcall(fn)
+        if ok and result then return result end
+        task.wait(step)
+    end
+    return false
+end
+
+local function waitForCharacter(timeout)
+    return waitFor(function()
+        local char, hrp, hum = getCharacter()
+        return char and hrp and hum and hum.Health > 0
+    end, timeout or 15, 0.1)
+end
+
+local function waitReadyForNextCycle(maxWait)
+    local start = now()
+    maxWait = maxWait or 15
+    while now() - start < maxWait and state.running and state.enabled do
+        local char, hrp, hum = getCharacter()
+        if char and hrp and hum and hum.Health > 0 then
+            local st = Cast.state(LocalPlayer)
+            local prompt = getPrompt()
+            local holding = char:FindFirstChild("HoldingPresent") ~= nil
+            if not st and prompt and prompt.Enabled and not holding then
+                return true
+            end
+        end
+        task.wait(0.05)
+    end
+    return false
+end
+
+-- ---------------------------------------------------------------------------
+-- Hook watcher: reacts to the red dot (phase "nibble") in the same frame
+-- ---------------------------------------------------------------------------
+
+local function hookWatcherStep()
+    if not state.running then return end
+    if not state.enabled then return end
+
+    local st = Cast.state(LocalPlayer)
+    local phase = st and st.phase or nil
+
+    if phase == "nibble" then
+        if not state.hook.active then
+            state.hook.active = true
+            state.hook.nibbles += 1
+            state.hook.tries = 0
+            state.hook.lastAt = now()
+            logEvent("nibble detected (red dot)")
+        end
+        state.hook.tries += 1
+        pcall(function() Client.click(true) end)
+        local after = Cast.state(LocalPlayer)
+        if after and after.phase == "bite" then
+            state.hook.active = false
+            state.hook.hooked += 1
+            logEvent(string.format("hook OK (try %d)", state.hook.tries))
+        elseif state.hook.tries == 25 then
+            logEvent("hook had no effect after 25 tries (phase=" .. tostring(after and after.phase) .. ")")
+        end
+    elseif state.hook.active then
+        -- The nibble ended without switching to "bite": missed
+        state.hook.active = false
+        state.misses += 1
+        logEvent("nibble MISSED (phase=" .. tostring(phase) .. ")")
+        writeStatus(true)
+    end
+end
+watcherConn = RunService.RenderStepped:Connect(hookWatcherStep)
+getgenv().afWatcher = watcherConn
+
+-- ---------------------------------------------------------------------------
+-- One fishing cycle
+-- ---------------------------------------------------------------------------
+
+local function farmCycle()
+    if not state.enabled then return "disabled" end
+    local char, hrp, hum = getCharacter()
+    if not char or not hrp or not hum or hum.Health <= 0 then
+        return "no_character"
+    end
+
+    local baseGingerbread = tonumber(LocalPlayer:GetAttribute("Gingerbread")) or 0
+    local st = Cast.state(LocalPlayer)
+
+    if not st then
+        evadeIfNeeded(false)
+        state.status = "waiting_prompt"
+        writeStatus()
+
+        -- Wait for an active prompt (or a cast that already started)
+        local tStart = now()
+        local ready = false
+        while state.running and state.enabled and (now() - tStart) < 8 do
+            local _, h, hu = getCharacter()
+            if not h or not hu or hu.Health <= 0 then break end
+            if Cast.state(LocalPlayer) then break end
+            local pr = getPrompt()
+            if pr and pr.Enabled then
+                ready = true
+                break
+            end
+            task.wait(0.05)
+        end
+        if not state.enabled then return "disabled" end
+
+        if Cast.state(LocalPlayer) then
+            -- a cast just started: join it
+        elseif ready then
+            triggerPrompt()
+            if not state.enabled then return "disabled" end
+            state.status = "prompt_triggered"
+            writeStatus(true)
+
+            -- The server equips the rod, then Client starts the cast
+            waitFor(function()
+                return Cast.state(LocalPlayer) ~= nil
+            end, 5, 0.02)
+        else
+            state.status = "prompt_inactive"
+            return "prompt_inactive"
+        end
+
+        if not state.enabled then return "disabled" end
+        st = Cast.state(LocalPlayer)
+        if not st then
+            state.status = "cast_not_started"
+            return "cast_not_started"
+        end
+    end
+
+    -- Wait for the hook: the watcher clicks as soon as the phase becomes "nibble"
+    state.status = "waiting_nibble"
+    writeStatus()
+    local hookResult = "timeout"
+    local t0 = now()
+    while state.running and state.enabled and (now() - t0) < 40 do
+        local s = Cast.state(LocalPlayer)
+        if s and s.phase == "bite" then
+            hookResult = "bite"
+            break
+        end
+        if not s then
+            hookResult = "lost"
+            break
+        end
+        task.wait(0.01)
+    end
+    if not state.enabled then return "disabled" end
+    if hookResult ~= "bite" then
+        state.status = "no_hook"
+        if hookResult == "timeout" then
+            abortCast("no hook")
+        else
+            logEvent("cast lost before the hook")
+        end
+        writeStatus(true)
+        return "no_hook"
+    end
+
+    -- Our minigame (SurfaceGui AlwaysOnTop) must appear
+    local gui = nil
+    local guiDeadline = now() + 3
+    while state.running and state.enabled and now() < guiDeadline do
+        local s = Cast.state(LocalPlayer)
+        if not s or s.phase ~= "bite" then break end
+        gui = getOwnMinigame()
+        if gui then break end
+        task.wait(0.01)
+    end
+    if not state.enabled then return "disabled" end
+    if not gui then
+        local s = Cast.state(LocalPlayer)
+        if s and s.phase == "bite" then
+            logEvent("minigame GUI not found (bite stuck)")
+            state.status = "gui_missing"
+            abortCast("no GUI")
+        else
+            logEvent("minigame GUI not found (phase=" .. tostring(s and s.phase) .. ")")
+            state.status = "gui_missing"
+        end
+        writeStatus(true)
+        return "no_gui"
+    end
+
+    state.status = "minigame"
+    writeStatus(true)
+    runnerActive = true
+    local won, duration = playMinigame(gui)
+    runnerActive = false
+    resetMinigamePressed()
+    logEvent(string.format("minigame finished win=%s duration=%.2f", tostring(won), duration))
+    if not state.enabled then return "disabled" end
+
+    -- Wait for the server reward (Gingerbread increases)
+    state.status = "reeling"
+    writeStatus(true)
+    local rewardDeadline = now() + (won and 12 or 1.5)
+    local newGingerbread = baseGingerbread
+    while state.running and state.enabled and now() < rewardDeadline do
+        newGingerbread = tonumber(LocalPlayer:GetAttribute("Gingerbread")) or baseGingerbread
+        if newGingerbread > baseGingerbread then break end
+        if not won then
+            local s = Cast.state(LocalPlayer)
+            if not s then break end
+        end
+        task.wait(0.05)
+    end
+
+    if newGingerbread > baseGingerbread then
+        state.catches += 1
+        logEvent(string.format("CATCH #%d (+%d gingerbread -> %d)", state.catches, newGingerbread - baseGingerbread, newGingerbread))
+        state.status = "caught"
+        writeStatus(true)
+        -- Let the server finish the reel / animation
+        task.wait(0.9)
+        return "done"
+    else
+        state.fails += 1
+        local s = Cast.state(LocalPlayer)
+        logEvent(string.format("no reward (won=%s phase=%s)", tostring(won), tostring(s and s.phase)))
+        state.status = "cycle_failed"
+        if s and s.phase == "bite" then
+            abortCast("cycle failed")
+        end
+        writeStatus(true)
+        return "cycle_failed"
+    end
+end
+
+-- ---------------------------------------------------------------------------
+-- Main loop (idle when disabled: the player is completely free)
+-- ---------------------------------------------------------------------------
+
+local mainLoopRunning = false
+
+function startMainLoop()
+    if mainLoopRunning or not state.running then return end
+    mainLoopRunning = true
+    task.spawn(function()
+        logEvent(string.format("autofish ready, anchor=%.1f,%.1f,%.1f", state.anchorPos.X, state.anchorPos.Y, state.anchorPos.Z))
+        waitForCharacter(20)
+
+        while state.running do
+            if not state.enabled then
+                -- Disabled: hands off, the player and the character are free.
+                task.wait(0.2)
+            else
+                local ok, result = pcall(function()
+                    if not waitForCharacter(10) then
+                        state.status = "waiting_character"
+                        return "no_char"
+                    end
+                    -- Put the character back under the ice if the HRP is not there
+                    local _, hrp = getCharacter()
+                    if hrp and (hrp.Position - state.anchorPos).Magnitude > 0.5 then
+                        pcall(function()
+                            hrp.Anchored = false
+                            hrp.CFrame = state.anchorCF
+                        end)
+                    end
+                    return farmCycle()
+                end)
+
+                if not state.running then break end
+                if not ok then
+                    state.status = "error"
+                    logEvent("loop error: " .. tostring(result))
+                    writeStatus(true)
+                    task.wait(1)
+                else
+                    if result == "done" then
+                        if not waitReadyForNextCycle(15) then
+                            task.wait(0.3)
+                        end
+                    elseif result == "disabled" then
+                        task.wait(0.1)
+                    elseif result == "no_character" or result == "no_char" then
+                        task.wait(0.5)
+                    else
+                        task.wait(0.7)
+                    end
+                    writeStatus(true)
+                end
+            end
+        end
+        mainLoopRunning = false
+    end)
+end
+
+-- ---------------------------------------------------------------------------
+-- Enable / Disable
+-- ---------------------------------------------------------------------------
+
+-- A cast started by our prompt just before disabling may appear slightly later
+-- (prompt hold -> server equips rod -> Client starts cast). Reel it if so.
+local function scheduleDisabledCastCleanup()
+    for _, delay in ipairs({ 0.8, 1.8 }) do
+        task.delay(delay, function()
+            if not state.running or state.enabled then return end
+            local s = Cast.state(LocalPlayer)
+            if s and s.phase ~= "reel" then
+                resetMinigamePressed()
+                abortCast("disabled")
+            end
+        end)
+    end
+end
+
+function state.setEnabled(on)
+    on = on and true or false
+    if not state.running or state.enabled == on then return end
+    state.enabled = on
+    if on then
+        -- Fresh start: cancel any cast in progress, re-apply the minigame easing
+        -- and dive back under the ice (the guard re-anchors on the next frame).
+        abortCast("re-enabled")
+        state.pendingDamage = 0
+        state.hook.active = false
+        applyMinigamePatch()
+        state.status = "active"
+        logEvent("autofarm ENABLED")
+    else
+        state.status = "disabled"
+        logEvent("autofarm DISABLED")
+        resetMinigamePressed()
+        abortCast("disabled")
+        restoreMinigamePatch()
+        releaseCharacter()
+        scheduleDisabledCastCleanup()
+    end
+    if updateUI then updateUI() end
+    writeStatus(true)
+end
+
+function state.toggle()
+    state.setEnabled(not state.enabled)
+end
+
+-- ---------------------------------------------------------------------------
+-- Mini UI
+-- ---------------------------------------------------------------------------
+
+local SHORT_STATUS = {
+    boot = "starting",
+    active = "active",
+    waiting_prompt = "waiting for prompt",
+    prompt_inactive = "prompt inactive",
+    prompt_triggered = "casting...",
+    cast_not_started = "cast failed",
+    waiting_nibble = "waiting for fish",
+    no_hook = "no hook",
+    gui_missing = "minigame missing",
+    minigame = "minigame",
+    reeling = "reeling...",
+    caught = "caught!",
+    cycle_failed = "failed",
+    error = "error",
+    disabled = "disabled",
+    waiting_character = "character...",
+    stopped = "stopped",
+}
+
+function updateUI()
+    local ui = state.ui
+    if not ui or not ui.gui or not ui.gui.Parent then return end
+    local on = state.enabled == true
+    ui.dot.BackgroundColor3 = on and Color3.fromRGB(52, 211, 153) or Color3.fromRGB(120, 130, 145)
+    local stText
+    if on then
+        stText = SHORT_STATUS[state.status] or tostring(state.status)
+    else
+        stText = "disabled"
+    end
+    local catchWord = (state.catches == 1) and "catch" or "catches"
+    local failWord = (state.fails == 1) and "fail" or "fails"
+    ui.status.Text = string.format("%d %s · %d %s · %s", state.catches, catchWord, state.fails, failWord, stText)
+    ui.button.Text = on and "Disable" or "Enable"
+    local hov = ui.hover and ui.hover() or false
+    local add = hov and 22 or 0
+    if on then
+        ui.button.BackgroundColor3 = Color3.fromRGB(196 + add, 62 + add, 68 + add)
+    else
+        ui.button.BackgroundColor3 = Color3.fromRGB(36 + add, 158 + add, 98 + add)
+    end
+end
+
+local function createUI()
+    local pg = LocalPlayer:FindFirstChildOfClass("PlayerGui")
+    if not pg then return nil end
+    local old = pg:FindFirstChild("AutoFishMiniUI")
+    if old then old:Destroy() end
+
+    local gui = Instance.new("ScreenGui")
+    gui.Name = "AutoFishMiniUI"
+    gui.ResetOnSpawn = false
+    gui.IgnoreGuiInset = true
+    gui.DisplayOrder = 200
+    gui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+    gui.Parent = pg
+
+    local main = Instance.new("Frame")
+    main.Name = "Panel"
+    main.AnchorPoint = Vector2.new(0, 0)
+    main.Position = UDim2.new(0, 12, 0, 92)
+    main.Size = UDim2.fromOffset(224, 86)
+    main.BackgroundColor3 = Color3.fromRGB(17, 21, 29)
+    main.BackgroundTransparency = 0.04
+    main.BorderSizePixel = 0
+    main.Active = true
+    main.Parent = gui
+
+    local corner = Instance.new("UICorner")
+    corner.CornerRadius = UDim.new(0, 12)
+    corner.Parent = main
+
+    local stroke = Instance.new("UIStroke")
+    stroke.Color = Color3.fromRGB(255, 255, 255)
+    stroke.Transparency = 0.88
+    stroke.Thickness = 1
+    stroke.ApplyStrokeMode = Enum.ApplyStrokeMode.Border
+    stroke.Parent = main
+
+    local header = Instance.new("Frame")
+    header.Name = "Header"
+    header.BackgroundTransparency = 1
+    header.Position = UDim2.new(0, 10, 0, 7)
+    header.Size = UDim2.new(1, -20, 0, 20)
+    header.Parent = main
+
+    local dot = Instance.new("Frame")
+    dot.Name = "Dot"
+    dot.Size = UDim2.fromOffset(8, 8)
+    dot.Position = UDim2.new(0, 0, 0, 6)
+    dot.BackgroundColor3 = Color3.fromRGB(52, 211, 153)
+    dot.BorderSizePixel = 0
+    dot.Parent = header
+    local dotCorner = Instance.new("UICorner")
+    dotCorner.CornerRadius = UDim.new(1, 0)
+    dotCorner.Parent = dot
+
+    local title = Instance.new("TextLabel")
+    title.Name = "Title"
+    title.BackgroundTransparency = 1
+    title.Position = UDim2.new(0, 16, 0, 0)
+    title.Size = UDim2.new(0, 110, 1, 0)
+    title.Font = Enum.Font.GothamBold
+    title.TextSize = 12
+    title.TextColor3 = Color3.fromRGB(236, 240, 247)
+    title.TextXAlignment = Enum.TextXAlignment.Left
+    title.Text = "AUTOFISH"
+    title.Parent = header
+
+    local tag = Instance.new("TextLabel")
+    tag.Name = "Tag"
+    tag.BackgroundTransparency = 1
+    tag.AnchorPoint = Vector2.new(1, 0)
+    tag.Position = UDim2.new(1, 0, 0, 1)
+    tag.Size = UDim2.new(0, 90, 1, 0)
+    tag.Font = Enum.Font.GothamMedium
+    tag.TextSize = 10
+    tag.TextColor3 = Color3.fromRGB(130, 142, 160)
+    tag.TextXAlignment = Enum.TextXAlignment.Right
+    tag.Text = "under ice"
+    tag.Parent = header
+
+    local statusLabel = Instance.new("TextLabel")
+    statusLabel.Name = "Status"
+    statusLabel.BackgroundTransparency = 1
+    statusLabel.Position = UDim2.new(0, 10, 0, 29)
+    statusLabel.Size = UDim2.new(1, -20, 0, 14)
+    statusLabel.Font = Enum.Font.Gotham
+    statusLabel.TextSize = 11
+    statusLabel.TextColor3 = Color3.fromRGB(165, 176, 192)
+    statusLabel.TextXAlignment = Enum.TextXAlignment.Left
+    statusLabel.Text = "0 catches · 0 fails · starting"
+    statusLabel.Parent = main
+
+    local button = Instance.new("TextButton")
+    button.Name = "Toggle"
+    button.Position = UDim2.new(0, 10, 0, 49)
+    button.Size = UDim2.new(1, -20, 0, 27)
+    button.BackgroundColor3 = Color3.fromRGB(196, 62, 68)
+    button.BorderSizePixel = 0
+    button.AutoButtonColor = false
+    button.Font = Enum.Font.GothamBold
+    button.TextSize = 12
+    button.TextColor3 = Color3.fromRGB(255, 255, 255)
+    button.Text = "Disable"
+    button.Parent = main
+
+    local btnCorner = Instance.new("UICorner")
+    btnCorner.CornerRadius = UDim.new(0, 8)
+    btnCorner.Parent = button
+
+    -- Move the panel by dragging its header
+    local dragStart, startPos
+    header.InputBegan:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+            dragStart = input.Position
+            startPos = main.Position
+            local moveConn
+            moveConn = input.Changed:Connect(function()
+                if input.UserInputState == Enum.UserInputState.End then
+                    if moveConn then moveConn:Disconnect() end
+                    dragStart = nil
+                elseif dragStart then
+                    local delta = input.Position - dragStart
+                    main.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + delta.X, startPos.Y.Scale, startPos.Y.Offset + delta.Y)
+                end
+            end)
+        end
+    end)
+
+    local hover = false
+    button.MouseEnter:Connect(function() hover = true; updateUI() end)
+    button.MouseLeave:Connect(function() hover = false; updateUI() end)
+    button.Activated:Connect(function()
+        if type(state.toggle) == "function" then state.toggle() end
+    end)
+
+    state.ui = {
+        gui = gui,
+        main = main,
+        dot = dot,
+        status = statusLabel,
+        button = button,
+        hover = function() return hover end,
+    }
+    return state.ui
+end
+
+-- ---------------------------------------------------------------------------
+-- Full stop (removes everything, including the UI)
+-- ---------------------------------------------------------------------------
+
+function state.stop()
+    if not state.running then return end
+    state.running = false
+    state.enabled = false
+    state.status = "stopped"
+
+    if watcherConn then pcall(function() watcherConn:Disconnect() end); watcherConn = nil end
+    getgenv().afWatcher = nil
+    getgenv().afWatcherStop = true
+    if guardConn then pcall(function() guardConn:Disconnect() end); guardConn = nil end
+    getgenv().underIceGuard = nil
+    if charConn then pcall(function() charConn:Disconnect() end); charConn = nil end
+    if charAddedConn then pcall(function() charAddedConn:Disconnect() end); charAddedConn = nil end
+
+    resetMinigamePressed()
+    restoreMinigamePatch()
+
+    local s = Cast.state(LocalPlayer)
+    if s and s.phase ~= "reel" then
+        pcall(function() FishingRemote:FireServer("reel") end)
+        pcall(function() Cast.reel(LocalPlayer) end)
+    end
+
+    releaseCharacter()
+
+    if state.ui and state.ui.gui then
+        pcall(function() state.ui.gui:Destroy() end)
+    end
+    state.ui = nil
+
+    if getgenv().autofishUnderIce == state then
+        getgenv().autofishUnderIce = nil
+    end
+    writeStatus(true)
+end
+
+-- ---------------------------------------------------------------------------
+-- Start
+-- ---------------------------------------------------------------------------
+
+applyMinigamePatch()
+createUI()
+updateUI()
+startMainLoop()
+
+task.spawn(function()
+    while state.running do
+        task.wait(0.25)
+        if updateUI then updateUI() end
+    end
+end)
+
+writeStatus(true)
+return "autofish_underice_started"
